@@ -9,7 +9,7 @@ fail() { printf '錯誤：%s\n' "$*" >&2; exit 1; }
 for tool in xcodebuild xcrun codesign python3 ditto; do
   command -v "$tool" >/dev/null 2>&1 || fail "找不到 $tool。請先完成 Xcode 與 Command Line Tools 的安裝。"
 done
-VERSION="$(xcodebuild -version | awk '/^Xcode / {print $2; exit}')"
+VERSION="$(xcodebuild -version | awk '/^Xcode / {print $2}')"
 [[ -n "$VERSION" ]] || fail '請在 Xcode Settings → Locations 選擇完整 Xcode 的 Command Line Tools。'
 MAJOR="${VERSION%%.*}"
 [[ "$MAJOR" -ge 26 ]] || fail "需要 Xcode 26 或更新版本；目前是 $VERSION。"

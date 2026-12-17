@@ -50,12 +50,19 @@ jobs:
           xcrun --sdk watchos --show-sdk-version
           python3 -m unittest discover -s builder/scripts/IPA -p 'test_*.py' -v
 
-      - name: Install free XcodeGen tool
+      - name: Install pinned official XcodeGen binary
         shell: bash
         run: |
           set -euo pipefail
-          brew install xcodegen
-          xcodegen --version
+          TOOL_DIR="$RUNNER_TEMP/xcodegen-2.49.1"
+          mkdir -p "$TOOL_DIR/prefix"
+          curl --fail --location --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o "$TOOL_DIR/xcodegen.zip"
+          printf '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  %s\n' "$TOOL_DIR/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$TOOL_DIR/xcodegen.zip" -d "$TOOL_DIR"
+          bash "$TOOL_DIR/xcodegen/install.sh" "$TOOL_DIR/prefix"
+          chmod +x "$TOOL_DIR/prefix/bin/xcodegen"
+          echo "$TOOL_DIR/prefix/bin" >> "$GITHUB_PATH"
+          "$TOOL_DIR/prefix/bin/xcodegen" --version
 
       - name: Generate original Xcode project
         working-directory: source
