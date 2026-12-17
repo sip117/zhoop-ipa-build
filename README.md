@@ -2,7 +2,7 @@
 
 Build a sideload IPA from the [hackyguru/zhoop](https://github.com/hackyguru/zhoop) source snapshot `4eb04683c65428e1226a286622e489db3f5acaf6`.
 
-This repository contains only build tools. The workflow checks out the original source, generates the Xcode project and builds the `NOOPiOS` scheme as a Release iPhoneOS device app. It runs manually on GitHub's standard `macos-26` runner; no paid APIs, larger runners or private signing credentials are used. There are no automatic push, pull-request or scheduled builds.
+This repository contains only build tools. The workflow checks out the original source, generates the Xcode project and builds the `NOOPiOS` scheme as a Release iPhoneOS device app. It runs manually on GitHub's standard `macos-26-intel` runner; no paid APIs, larger runners or private signing credentials are used. There are no automatic push, pull-request or scheduled builds.
 
 ## Download
 
