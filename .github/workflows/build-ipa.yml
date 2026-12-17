@@ -1,0 +1,103 @@
+name: Build Zhoop IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zhoop-ipa-build
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPOSITORY: hackyguru/zhoop
+  SOURCE_REVISION: 4eb04683c65428e1226a286622e489db3f5acaf6
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Check out build tools
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          path: builder
+          persist-credentials: false
+
+      - name: Check out fixed Zhoop source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: hackyguru/zhoop
+          ref: 4eb04683c65428e1226a286622e489db3f5acaf6
+          path: source
+          persist-credentials: false
+
+      - name: Verify source and Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_REVISION"
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk watchos --show-sdk-version
+          python3 -m unittest discover -s builder/scripts/IPA -p 'test_*.py' -v
+
+      - name: Install free XcodeGen tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Generate original Xcode project
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          cp ../builder/scripts/Build-IPA.command Build-IPA.command
+          mkdir -p Tools/IPA
+          cp ../builder/scripts/IPA/prepare_sideload.py Tools/IPA/prepare_sideload.py
+
+      - name: Build and verify sideload IPA
+        working-directory: source
+        shell: bash
+        run: bash Build-IPA.command
+
+      - name: Publish IPA release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir release
+          IPA=$(find source/ipa-output -maxdepth 1 -type f -name '*.ipa' -print | head -n 1)
+          test -n "$IPA"
+          cp "$IPA" release/Zhoop-sideload.ipa
+          cp source/LICENSE release/LICENSE.txt
+          cp source/NOTICE release/NOTICE.txt
+          cp source/ATTRIBUTION.md release/ATTRIBUTION.md
+          shasum -a 256 release/Zhoop-sideload.ipa | awk '{print $1 "  Zhoop-sideload.ipa"}' > release/SHA256SUMS.txt
+          printf '%s\n' "$SOURCE_REPOSITORY" "$SOURCE_REVISION" > release/SOURCE-REVISION.txt
+          python3 builder/scripts/write_release_notes.py source release/BUILD-INFO.json release/RELEASE-NOTES.md
+          TAG="ipa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" release/Zhoop-sideload.ipa release/SHA256SUMS.txt \
+            release/BUILD-INFO.json release/SOURCE-REVISION.txt release/LICENSE.txt \
+            release/NOTICE.txt release/ATTRIBUTION.md \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title 'Zhoop IPA · source 4eb0468' --notes-file release/RELEASE-NOTES.md
+          printf '## IPA ready\n\nhttps://github.com/%s/releases/tag/%s\n' "$GITHUB_REPOSITORY" "$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show compilation errors if failed
+        if: failure()
+        shell: bash
+        run: |
+          find source/ipa-output -maxdepth 1 -type f -name '*.log' -print -exec tail -n 100 {} \; 2>/dev/null || true

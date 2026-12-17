@@ -1,0 +1,10 @@
+source/
+release/
+build/
+ipa-output/
+__pycache__/
+*.pyc
+*.ipa
+*.p12
+*.mobileprovision
+.DS_Store
