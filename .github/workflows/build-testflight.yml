@@ -1,0 +1,248 @@
+name: Build Zhoop TestFlight IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'Your approved, unique iOS Bundle ID (not com.noopapp.noop)'
+        required: true
+        type: string
+      team_id:
+        description: 'Apple Developer Team ID: 10 uppercase letters/digits, NOT Issuer ID'
+        required: true
+        type: string
+      build_number:
+        description: 'Unused build number for version 11.8.0 (1-9999)'
+        required: true
+        default: '415'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zhoop-testflight-build
+  cancel-in-progress: false
+
+env:
+  SOURCE_REVISION: 4eb04683c65428e1226a286622e489db3f5acaf6
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      APP_BUNDLE_ID: ${{ inputs.bundle_id }}
+      APPLE_TEAM_ID: ${{ inputs.team_id }}
+      APP_BUILD_NUMBER: ${{ inputs.build_number }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+    steps:
+      - name: Check out build tools
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          path: builder
+          persist-credentials: false
+
+      - name: Check out fixed Zhoop source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: hackyguru/zhoop
+          ref: 4eb04683c65428e1226a286622e489db3f5acaf6
+          path: source
+          persist-credentials: false
+
+      - name: Check credentials and prepare isolated signing keychain
+        shell: bash
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re, uuid
+          issuer = os.environ['ASC_ISSUER_ID'].strip()
+          key_id = os.environ['ASC_KEY_ID'].strip()
+          private_key = os.environ['ASC_PRIVATE_KEY'].strip()
+          if not issuer or not key_id or not private_key:
+              raise SystemExit('Missing repository Actions secrets: ASC_ISSUER_ID, ASC_KEY_ID, ASC_PRIVATE_KEY.')
+          try:
+              uuid.UUID(issuer)
+          except ValueError:
+              raise SystemExit('ASC_ISSUER_ID must be the API team key Issuer ID, not the Developer Team ID.')
+          if not re.fullmatch(r'[A-Z0-9]{10}', key_id):
+              raise SystemExit('ASC_KEY_ID must be a 10-character API key identifier.')
+          if not private_key.startswith('-----BEGIN PRIVATE KEY-----') or not private_key.endswith('-----END PRIVATE KEY-----'):
+              raise SystemExit('ASC_PRIVATE_KEY must contain the complete .p8 file text, including BEGIN/END lines.')
+          folder = pathlib.Path(os.environ['RUNNER_TEMP']) / 'zhoop-apple-auth'
+          folder.mkdir(mode=0o700, exist_ok=True)
+          path = folder / 'AuthKey.p8'
+          path.write_text(private_key + '\n')
+          path.chmod(0o600)
+          print(f'::add-mask::{issuer}')
+          print(f'::add-mask::{key_id}')
+          with open(os.environ['GITHUB_ENV'], 'a') as envfile:
+              envfile.write(f'ASC_ISSUER_ID={issuer}\nASC_KEY_ID={key_id}\n')
+          PY
+          openssl pkey -in "$RUNNER_TEMP/zhoop-apple-auth/AuthKey.p8" -noout
+          security default-keychain -d user > "$RUNNER_TEMP/zhoop-original-keychain.txt"
+          KEYCHAIN="$RUNNER_TEMP/zhoop-signing.keychain-db"
+          PASSWORD=$(openssl rand -hex 24)
+          security create-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" /Library/Keychains/System.keychain
+          security default-keychain -d user -s "$KEYCHAIN"
+          unset PASSWORD
+
+      - name: Select Xcode and install pinned build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_REVISION"
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          TOOL_DIR="$RUNNER_TEMP/xcodegen-2.49.1"
+          mkdir -p "$TOOL_DIR/prefix"
+          curl --fail --location --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o "$TOOL_DIR/xcodegen.zip"
+          printf '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  %s\n' "$TOOL_DIR/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$TOOL_DIR/xcodegen.zip" -d "$TOOL_DIR"
+          bash "$TOOL_DIR/xcodegen/install.sh" "$TOOL_DIR/prefix"
+          echo "$TOOL_DIR/prefix/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/zhoop-python"
+          "$RUNNER_TEMP/zhoop-python/bin/pip" --disable-pip-version-check install 'PyYAML==6.0.2'
+          echo "$RUNNER_TEMP/zhoop-python/bin" >> "$GITHUB_PATH"
+
+      - name: Test and generate iPhone plus widgets distribution project
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s builder/scripts/IPA -p 'test_*.py' -v
+          python3 builder/scripts/IPA/prepare_testflight.py \
+            --source source --bundle-id "$APP_BUNDLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --build-number "$APP_BUILD_NUMBER" --output source/project-testflight.yml
+          python3 - <<'PY'
+          import os, pathlib, yaml
+          project = yaml.safe_load(pathlib.Path('source/project-testflight.yml').read_text())
+          canonical = project['settings']['base']['CURRENT_PROJECT_VERSION']
+          with open(os.environ['GITHUB_ENV'], 'a') as envfile:
+              envfile.write(f'APP_BUILD_NUMBER={canonical}\n')
+          PY
+          (cd source && xcodegen generate --spec project-testflight.yml)
+
+      - name: Archive with Xcode automatic signing
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p testflight-output
+          xcodebuild -project Strand.xcodeproj -scheme NOOPiOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/zhoop-testflight-derived" \
+            -archivePath "$RUNNER_TEMP/Zhoop.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/zhoop-apple-auth/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            CODE_SIGNING_ALLOWED=YES archive 2>&1 | tee testflight-output/archive.log
+
+      - name: Export App Store Connect IPA without uploading
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, plistlib
+          options = {
+              'method': 'app-store-connect',
+              'destination': 'export',
+              'signingStyle': 'automatic',
+              'teamID': os.environ['APPLE_TEAM_ID'],
+              'manageAppVersionAndBuildNumber': False,
+              'stripSwiftSymbols': True,
+              'uploadSymbols': True,
+          }
+          path = pathlib.Path(os.environ['RUNNER_TEMP']) / 'Zhoop-ExportOptions.plist'
+          path.write_bytes(plistlib.dumps(options))
+          PY
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Zhoop.xcarchive" \
+            -exportPath "$RUNNER_TEMP/zhoop-testflight-export" \
+            -exportOptionsPlist "$RUNNER_TEMP/Zhoop-ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/zhoop-apple-auth/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            2>&1 | tee testflight-output/export.log
+
+      - name: Verify Apple distribution signature and profiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          python3 builder/scripts/IPA/verify_testflight.py \
+            --export-dir "$RUNNER_TEMP/zhoop-testflight-export" \
+            --bundle-id "$APP_BUNDLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --build-number "$APP_BUILD_NUMBER" --release-dir release
+          cp source/LICENSE release/LICENSE.txt
+          cp source/NOTICE release/NOTICE.txt
+          cp source/ATTRIBUTION.md release/ATTRIBUTION.md
+          printf '%s\n' hackyguru/zhoop "$SOURCE_REVISION" > release/SOURCE-REVISION.txt
+
+      - name: Publish verified distribution IPA for EasyIPA
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="testflight-ipa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          python3 - <<'PY'
+          import os, pathlib
+          bundle = os.environ['APP_BUNDLE_ID']
+          text = f'''# Zhoop App Store Connect distribution IPA
+
+          Exported for TestFlight/App Store Connect using Xcode automatic signing. The build verifies Apple-rooted signatures, App Store provisioning profiles, HealthKit and matching App Groups before publishing.
+
+          - Version: 11.8.0 ({os.environ['APP_BUILD_NUMBER']})
+          - Bundle ID: `{bundle}`
+          - Source: hackyguru/zhoop @ {os.environ['SOURCE_REVISION']}
+          - Includes iPhone/iPad app and widgets/Live Activities; excludes Watch.
+          - Original Swift source unchanged. No real-device installation or Apple server acceptance is claimed.
+          - No automatic upload, TestFlight invitation, App Review submission or App Store publication is performed.
+
+          Before uploading in EasyIPA, create an App Store Connect app record in the same team with exactly this Bundle ID. Use the same team's API credentials. Apple processing, compliance questions and TestFlight configuration remain separate steps. Noncommercial use only; original LICENSE/NOTICE/ATTRIBUTION attached.
+          '''
+          pathlib.Path('release/RELEASE-NOTES.md').write_text(text)
+          PY
+          gh release create "$TAG" release/Zhoop-TestFlight.ipa release/SHA256SUMS.txt \
+            release/BUILD-INFO.json release/SOURCE-REVISION.txt release/LICENSE.txt \
+            release/NOTICE.txt release/ATTRIBUTION.md \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Zhoop TestFlight IPA · build $APP_BUILD_NUMBER" \
+            --notes-file release/RELEASE-NOTES.md
+          printf '## Distribution IPA exported (not uploaded to Apple)\n\nhttps://github.com/%s/releases/tag/%s\n' "$GITHUB_REPOSITORY" "$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show compilation errors if failed
+        if: failure()
+        shell: bash
+        run: |
+          find source/testflight-output -maxdepth 1 -type f -name '*.log' -print -exec tail -n 100 {} \; 2>/dev/null || true
+          echo 'If automatic signing fails, verify the API team key has certificates/identifiers/profiles and cloud distribution signing permissions. Account agreements must be accepted. App Group registration/linking may need to be completed in the Developer portal.'
+
+      - name: Delete temporary credentials and signing keychain
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [ -f "$RUNNER_TEMP/zhoop-original-keychain.txt" ]; then
+            ORIGINAL=$(tr -d '"\n' < "$RUNNER_TEMP/zhoop-original-keychain.txt" | sed 's/^ *//;s/ *$//')
+            if [ -n "$ORIGINAL" ] && [ -f "$ORIGINAL" ]; then
+              security default-keychain -d user -s "$ORIGINAL"
+              security list-keychains -d user -s "$ORIGINAL" /Library/Keychains/System.keychain
+            fi
+          fi
+          security delete-keychain "$RUNNER_TEMP/zhoop-signing.keychain-db"
+          rm -rf "$RUNNER_TEMP/zhoop-apple-auth"
+          rm -f "$RUNNER_TEMP/zhoop-original-keychain.txt"
